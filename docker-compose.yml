@@ -1,0 +1,68 @@
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ato_user
+      POSTGRES_PASSWORD: ato_offline_dev
+      POSTGRES_DB: ato_obs_lab
+    networks:
+      - ato_obs_internal
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ato_user -d ato_obs_lab"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+    cpus: "0.75"
+    mem_limit: 512m
+
+  # Isolated solve container: internal bridge only (no egress), /tests and /solution NOT mounted
+  solve:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: fraud-pipeline-obs-17296:latest
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://ato_user:ato_offline_dev@db:5432/ato_obs_lab
+      ATO_CLOCK_ISO: "2026-04-01T00:00:00+00:00"
+      ATO_TRACE_JSONL_PATH: /tmp/ato_spans.jsonl
+      HARBOR_PHASE: solve
+      PYTHONPATH: /workspace/environment
+    networks:
+      - ato_obs_internal
+    cpus: "1.25"
+    mem_limit: 1024m
+    command: ["sleep", "infinity"]
+
+  # Grader container: internal bridge only (no egress), mounts /tests read-only
+  grader:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: fraud-pipeline-obs-17296:latest
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://ato_user:ato_offline_dev@db:5432/ato_obs_lab
+      ATO_CLOCK_ISO: "2026-04-01T00:00:00+00:00"
+      ATO_TRACE_JSONL_PATH: /tmp/ato_spans.jsonl
+      HARBOR_PHASE: eval
+      PYTHONPATH: /workspace/environment
+    volumes:
+      - ./tests:/tests:ro
+      - ./solution:/solution:ro
+      - ./audit:/audit:ro
+      - ./checkpoints:/checkpoints:ro
+    networks:
+      - ato_obs_internal
+    cpus: "1.25"
+    mem_limit: 1024m
+    command: ["pytest", "-q", "/tests/test_outputs.py"]
+
+networks:
+  ato_obs_internal:
+    driver: bridge
+    internal: true

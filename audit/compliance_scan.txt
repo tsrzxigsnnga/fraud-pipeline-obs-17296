@@ -1,0 +1,20 @@
+HARBOR COMPLIANCE SCAN REPORT
+=============================
+Target: /root/.gemini/antigravity/scratch/earn-100/clawhunt/wave2/builds/17296/fraud_pipeline_obs_17296
+Status: PASS
+Components Scanned: 11
+Blocked License Violations: 0
+Weak Copyleft Warnings: 0
+Unknown / Unresolved Licenses: 0
+Secret / PII Findings: 0
+Suppressed Synthetic PII Matches: 0
+
+[License Violations]
+  None
+
+[Secret & PII Findings]
+  None
+
+[Ecosystem Summary]
+  python: 9
+  repository: 2

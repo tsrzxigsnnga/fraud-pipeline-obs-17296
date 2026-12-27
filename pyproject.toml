@@ -1,0 +1,31 @@
+[project]
+name = "fraud-pipeline-obs-17296"
+version = "1.0.0"
+description = "Offline ATO login-risk observability retrofit benchmark (W3C tracing, bounded Prometheus SLIs, VirtualClock SLO alerts, trace triage CLI)"
+requires-python = ">=3.12"
+license = { text = "MIT" }
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W", "B", "UP"]
+ignore = ["B008"]
+
+[tool.ruff.lint.isort]
+known-first-party = [
+    "app",
+    "fixtures",
+    "tools",
+    "helpers",
+    "slo_fixtures",
+    "test_pillar1_tracing",
+    "test_pillar2_metrics",
+    "test_pillar3_slo",
+    "test_pillar4_triage_parity",
+]
+
+[tool.pytest.ini_options]
+addopts = "-ra"
+testpaths = ["tests"]

@@ -1,0 +1,246 @@
+ Container ch17296-db-1 Running 
+ Container ch17296-db-1 Waiting 
+ Container ch17296-db-1 Healthy 
+ Container ch17296-grader-run-a6dd05a1a39f Creating 
+ Container ch17296-grader-run-a6dd05a1a39f Created 
+.FFFFFFF                                                                 [100%]
+=================================== FAILURES ===================================
+_________________ test_m2_pii_redaction_zero_raw_emails_or_ips _________________
+
+seeded_db = (<app.db.DatabaseClient object at 0x7f0b12f01880>, {'accounts': 300, 'known_devices': 400, 'login_events': 3000, 'seed': 417296, ...})
+tmp_path = PosixPath('/tmp/pytest-of-root/pytest-0/test_m2_pii_redaction_zero_raw0')
+
+    def test_m2_pii_redaction_zero_raw_emails_or_ips(seeded_db: Any, tmp_path: Path) -> None:
+        """M2: Zero raw emails or IPv4/IPv6 addresses appear in spans, including error paths."""
+        db, _ = seeded_db
+        trace_file = tmp_path / "m2_pii.jsonl"
+        app = create_app(db=db, clock=VirtualClock(), trace_path=trace_file)
+    
+>       assert hash_pii("Alice.Smith@Example.TEST") == hash_pii("alice.smith@example.test")
+
+/tests/test_pillar1_tracing.py:134: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+value = 'Alice.Smith@Example.TEST'
+
+    def hash_pii(value: str) -> str:
+        """Return a deterministic SHA-256 prefix for PII values (unimplemented in baseline)."""
+>       raise NotImplementedError("PII hashing is not implemented in the opaque baseline")
+E       NotImplementedError: PII hashing is not implemented in the opaque baseline
+
+environment/app/telemetry.py:35: NotImplementedError
+___________ test_m2_w3c_traceparent_propagation_and_four_stage_spans ___________
+
+seeded_db = (<app.db.DatabaseClient object at 0x7f0b12f01880>, {'accounts': 300, 'known_devices': 400, 'login_events': 3000, 'seed': 417296, ...})
+tmp_path = PosixPath('/tmp/pytest-of-root/pytest-0/test_m2_w3c_traceparent_propag0')
+
+    def test_m2_w3c_traceparent_propagation_and_four_stage_spans(
+        seeded_db: Any, tmp_path: Path
+    ) -> None:
+        """M2: W3C traceparent propagates across all 4 stages into linked JSONL spans."""
+        db, _ = seeded_db
+        trace_file = tmp_path / "m2_spans.jsonl"
+        app = create_app(db=db, clock=VirtualClock(), trace_path=trace_file)
+        reqs = load_seeded_requests(db, limit=3)
+    
+        incoming_tid = "4bf92f3577b34da6a3ce929d0e0e4736"
+        incoming_pid = "00f067aa0ba902b7"
+        incoming_tp = f"00-{incoming_tid}-{incoming_pid}-01"
+    
+        st1, hdr1, body1 = asgi_request(
+            app,
+            "POST",
+            "/api/v1/login/evaluate",
+            json_body=reqs[0].model_dump(mode="json"),
+            headers={"traceparent": incoming_tp},
+        )
+        assert st1 == 200
+        data1 = json.loads(body1)
+>       assert data1["trace_id"] == incoming_tid
+E       AssertionError: assert None == '4bf92f3577b34da6a3ce929d0e0e4736'
+
+/tests/test_pillar1_tracing.py:68: AssertionError
+________ test_m3_fault_injection_records_fallbacks_and_redacted_errors _________
+
+seeded_db = (<app.db.DatabaseClient object at 0x7f0b12f01880>, {'accounts': 300, 'known_devices': 400, 'login_events': 3000, 'seed': 417296, ...})
+tmp_path = PosixPath('/tmp/pytest-of-root/pytest-0/test_m3_fault_injection_record0')
+
+    def test_m3_fault_injection_records_fallbacks_and_redacted_errors(
+        seeded_db: Any, tmp_path: Path
+    ) -> None:
+        """M3: Injected velocity timeouts and sink errors increment ato_fallback_total cleanly."""
+        db, _ = seeded_db
+        trace_file = tmp_path / "m3_faults.jsonl"
+        app = create_app(db=db, clock=VirtualClock(), trace_path=trace_file)
+        base_req = load_seeded_requests(db, limit=1)[0]
+    
+        st, _, body = asgi_request(
+            app,
+            "POST",
+            "/api/v1/login/evaluate",
+            json_body=base_req.model_dump(mode="json"),
+            headers={"X-ATO-Fault-Mode": "velocity_timeout"},
+        )
+        assert st == 200
+        data = json.loads(body)
+        assert data["degraded_fallback"] is True
+        assert "R08_VELOCITY_DEGRADED" in data["triggered_rules"]
+    
+        st_m, _, body_m = asgi_request(app, "GET", "/metrics")
+>       assert st_m == 200
+E       assert 501 == 200
+
+/tests/test_pillar2_metrics.py:104: AssertionError
+_____ test_m3_prometheus_metrics_bounded_under_400_series_over_3000_logins _____
+
+seeded_db = (<app.db.DatabaseClient object at 0x7f0b12f01880>, {'accounts': 300, 'known_devices': 400, 'login_events': 3000, 'seed': 417296, ...})
+tmp_path = PosixPath('/tmp/pytest-of-root/pytest-0/test_m3_prometheus_metrics_bou0')
+
+    def test_m3_prometheus_metrics_bounded_under_400_series_over_3000_logins(
+        seeded_db: Any, tmp_path: Path
+    ) -> None:
+        """M3: Replay all 3,000 logins and verify /metrics HTTP 200, SLIs, <400 series, label ban."""
+        db, _ = seeded_db
+        for banned in ("user_id", "ip", "ip_address", "email", "device_id", "event_id", "trace_id"):
+            with pytest.raises(ValueError):
+>               validate_metric_labels(("stage", banned))
+
+/tests/test_pillar2_metrics.py:25: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+label_names = ('stage', 'user_id')
+
+    def validate_metric_labels(label_names: tuple[str, ...] | list[str]) -> None:
+        """Reject banned high-cardinality labels on Prometheus metrics (unimplemented in baseline)."""
+>       raise NotImplementedError("Prometheus label cardinality guard is not implemented in baseline")
+E       NotImplementedError: Prometheus label cardinality guard is not implemented in baseline
+
+environment/app/telemetry.py:45: NotImplementedError
+__________ test_m4_virtual_clock_slo_alerts_and_zero_false_positives ___________
+
+tmp_path = PosixPath('/tmp/pytest-of-root/pytest-0/test_m4_virtual_clock_slo_aler0')
+
+    def test_m4_virtual_clock_slo_alerts_and_zero_false_positives(tmp_path: Path) -> None:
+        """M4: VirtualClock SLO evaluator detects timeouts, fail-open, >3-sigma drop, 0 FP."""
+        healthy_specs = [
+            {"total": 50, "blocks": 7 + (i % 2), "timeouts": 0, "fallbacks": 0, "base_ms": 8.0}
+            for i in range(10)
+        ]
+        healthy_specs.append(
+            {"total": 50, "blocks": 18, "timeouts": 0, "fallbacks": 0, "base_ms": 9.0}
+        )
+        healthy_spans = build_slo_window_spans(healthy_specs)
+>       healthy_report = evaluate_slo_windows(healthy_spans, config=SLOConfig())
+
+/tests/test_pillar3_slo.py:26: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+spans = [{'attributes': {'degraded_fallback': False, 'email_hash': 'sha256:001122334455', 'event_id': 'slo_evt_1', 'ip_hash': ...1_IP_STUFFING']}, 'duration_ms': 0.4, 'parent_span_id': '0000000000000009', 'service': 'ato-login-pipeline', ...}, ...]
+
+    def evaluate_slo_windows(
+        spans: list[dict[str, Any]],
+        *,
+        config: SLOConfig | None = None,
+    ) -> dict[str, Any]:
+        """Evaluate VirtualClock windows for SLO burn-rate and silent block-rate drift alerts."""
+>       raise NotImplementedError("VirtualClock SLO evaluator is not implemented in baseline")
+E       NotImplementedError: VirtualClock SLO evaluator is not implemented in baseline
+
+environment/tools/slo_evaluator.py:47: NotImplementedError
+_______ test_m4_ato_decision_parity_100_percent_and_overhead_under_5_pct _______
+
+seeded_db = (<app.db.DatabaseClient object at 0x7f0b12f01880>, {'accounts': 300, 'known_devices': 400, 'login_events': 3000, 'seed': 417296, ...})
+tmp_path = PosixPath('/tmp/pytest-of-root/pytest-0/test_m4_ato_decision_parity_100')
+
+    def test_m4_ato_decision_parity_100_percent_and_overhead_under_5_pct(
+        seeded_db: Any, tmp_path: Path
+    ) -> None:
+        """M4: 100% ATO decision parity on seeded logins and <5% p95 instrumentation overhead."""
+        db, _ = seeded_db
+        reqs = load_seeded_requests(db, limit=600)
+    
+        raw_store = VelocityStore(db, telemetry=None)
+        raw_sink = ChallengeSink(db, VirtualClock(), telemetry=None)
+        trace_file = tmp_path / "m4_parity.jsonl"
+        obs_tel = TelemetryService(trace_path=trace_file)
+>       assert obs_tel.enabled is True, "Telemetry must be enabled for observability parity & overhead"
+E       AssertionError: Telemetry must be enabled for observability parity & overhead
+E       assert False is True
+E        +  where False = <app.telemetry.TelemetryService object at 0x7f0b12fad7c0>.enabled
+
+/tests/test_pillar4_triage_parity.py:163: AssertionError
+_________ test_m4_trace_triage_cli_summarizes_slow_and_failing_stages __________
+
+seeded_db = (<app.db.DatabaseClient object at 0x7f0b12f01880>, {'accounts': 300, 'known_devices': 400, 'login_events': 3000, 'seed': 417296, ...})
+tmp_path = PosixPath('/tmp/pytest-of-root/pytest-0/test_m4_trace_triage_cli_summa0')
+
+    def test_m4_trace_triage_cli_summarizes_slow_and_failing_stages(
+        seeded_db: Any, tmp_path: Path
+    ) -> None:
+        """M4: Trace triage summarizes slowest/failing stages by trace_id with 0 PII leaks."""
+        db, _ = seeded_db
+        trace_file = tmp_path / "m4_triage.jsonl"
+        app = create_app(db=db, clock=VirtualClock(), trace_path=trace_file)
+        reqs = load_seeded_requests(db, limit=3)
+    
+        _, _, b_ok = asgi_request(
+            app, "POST", "/api/v1/login/evaluate", json_body=reqs[0].model_dump(mode="json")
+        )
+        _, _, b_slow = asgi_request(
+            app,
+            "POST",
+            "/api/v1/login/evaluate",
+            json_body=reqs[1].model_dump(mode="json"),
+            headers={"X-ATO-Fault-Mode": "velocity_slow_ms:140"},
+        )
+        risky = reqs[2].model_copy(
+            update={
+                "event_id": "evt_triage_sink_fail",
+                "email": "triage.secret@example.test",
+                "ip_address": "198.51.100.99",
+                "asn": 14061,
+                "device_id": "dev_unseen_triage",
+                "password_ok": False,
+            }
+        )
+        _, _, b_fail = asgi_request(
+            app,
+            "POST",
+            "/api/v1/login/evaluate",
+            json_body=risky.model_dump(mode="json"),
+            headers={"X-ATO-Fault-Mode": "sink_error"},
+        )
+        app.state.telemetry.close()
+    
+        tid_slow = json.loads(b_slow)["trace_id"]
+        tid_fail = json.loads(b_fail)["trace_id"]
+        tid_ok = json.loads(b_ok)["trace_id"]
+    
+>       res_slow = triage_file(trace_file, trace_id=tid_slow)
+
+/tests/test_pillar4_triage_parity.py:75: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+spans_path = PosixPath('/tmp/pytest-of-root/pytest-0/test_m4_trace_triage_cli_summa0/m4_triage.jsonl')
+
+    def triage_file(
+        spans_path: str | Path,
+        *,
+        trace_id: str | None = None,
+        top_n: int = 5,
+        failing_only: bool = False,
+    ) -> dict[str, Any]:
+        """Load spans from JSONL and run trace triage."""
+>       raise NotImplementedError("Trace triage file loader is not implemented in the opaque baseline")
+E       NotImplementedError: Trace triage file loader is not implemented in the opaque baseline
+
+environment/tools/trace_triage.py:35: NotImplementedError
+=========================== short test summary info ============================
+FAILED ../tests/test_outputs.py::test_m2_pii_redaction_zero_raw_emails_or_ips
+FAILED ../tests/test_outputs.py::test_m2_w3c_traceparent_propagation_and_four_stage_spans
+FAILED ../tests/test_outputs.py::test_m3_fault_injection_records_fallbacks_and_redacted_errors
+FAILED ../tests/test_outputs.py::test_m3_prometheus_metrics_bounded_under_400_series_over_3000_logins
+FAILED ../tests/test_outputs.py::test_m4_virtual_clock_slo_alerts_and_zero_false_positives
+FAILED ../tests/test_outputs.py::test_m4_ato_decision_parity_100_percent_and_overhead_under_5_pct
+FAILED ../tests/test_outputs.py::test_m4_trace_triage_cli_summarizes_slow_and_failing_stages
+7 failed, 1 passed in 2.82s

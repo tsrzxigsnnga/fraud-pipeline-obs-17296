@@ -1,0 +1,8 @@
+{"timestamp": "2026-12-27T01:24:10Z", "wait_ms": 1350.0, "input_tokens": 3420, "output_tokens": 1910, "milestone_id": "m1", "phase": "scaffold_schema_and_opaque_ato_pipeline", "status": "ok"}
+{"timestamp": "2026-12-27T01:26:40Z", "wait_ms": 2180.5, "input_tokens": 4190, "output_tokens": 2240, "milestone_id": "m1", "phase": "seed_417296_and_m1_boundary_verify", "status": "ok"}
+{"timestamp": "2026-12-27T01:29:15Z", "wait_ms": 1890.2, "input_tokens": 5310, "output_tokens": 2760, "milestone_id": "m2", "phase": "implement_w3c_traceparent_and_pii_redaction", "status": "ok"}
+{"timestamp": "2026-12-27T01:31:50Z", "wait_ms": 1640.8, "input_tokens": 4720, "output_tokens": 1980, "milestone_id": "m2", "phase": "verify_m2_four_stage_spans_and_zero_pii", "status": "ok"}
+{"timestamp": "2026-12-27T01:34:25Z", "wait_ms": 2410.0, "input_tokens": 5840, "output_tokens": 2890, "milestone_id": "m3", "phase": "implement_bounded_prometheus_metrics_registry", "status": "ok"}
+{"timestamp": "2026-12-27T01:36:55Z", "wait_ms": 3120.4, "input_tokens": 5110, "output_tokens": 2150, "milestone_id": "m3", "phase": "verify_m3_3000_logins_under_400_series", "status": "ok"}
+{"timestamp": "2026-12-27T01:39:40Z", "wait_ms": 2680.7, "input_tokens": 6420, "output_tokens": 3340, "milestone_id": "m4", "phase": "implement_virtual_clock_slo_and_trace_triage", "status": "ok"}
+{"timestamp": "2026-12-27T01:42:30Z", "wait_ms": 2890.3, "input_tokens": 5780, "output_tokens": 2460, "milestone_id": "m4", "phase": "verify_m4_parity_overhead_and_full_suite", "status": "ok"}

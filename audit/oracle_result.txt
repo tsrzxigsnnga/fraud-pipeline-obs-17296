@@ -1,0 +1,33 @@
+ Container ch17296-db-1 Running 
+ Container ch17296-db-1 Waiting 
+ Container ch17296-db-1 Healthy 
+ Container ch17296-grader-run-f75512fd9b4e Creating 
+ Container ch17296-grader-run-f75512fd9b4e Created 
+All checks passed!
+patching file environment/app/challenge_sink.py
+patching file environment/app/login_api.py
+patching file environment/app/metrics_store.py
+patching file environment/app/rule_eval.py
+patching file environment/app/telemetry.py
+patching file environment/app/velocity_store.py
+patching file environment/tools/slo_evaluator.py
+patching file environment/tools/trace_triage.py
+Applied reference.patch cleanly to /tmp/oracle_eval/environment
+All checks passed!
+============================= test session starts ==============================
+platform linux -- Python 3.12.16, pytest-8.3.4, pluggy-1.7.0 -- /usr/local/bin/python3.12
+cachedir: /tmp/pytest_cache
+rootdir: /tests
+plugins: anyio-4.16.0
+collecting ... collected 8 items
+
+../tests/test_outputs.py::test_m1_seed_determinism_and_baseline_decisions PASSED [ 12%]
+../tests/test_outputs.py::test_m2_pii_redaction_zero_raw_emails_or_ips PASSED [ 25%]
+../tests/test_outputs.py::test_m2_w3c_traceparent_propagation_and_four_stage_spans PASSED [ 37%]
+../tests/test_outputs.py::test_m3_fault_injection_records_fallbacks_and_redacted_errors PASSED [ 50%]
+../tests/test_outputs.py::test_m3_prometheus_metrics_bounded_under_400_series_over_3000_logins PASSED [ 62%]
+../tests/test_outputs.py::test_m4_virtual_clock_slo_alerts_and_zero_false_positives PASSED [ 75%]
+../tests/test_outputs.py::test_m4_ato_decision_parity_100_percent_and_overhead_under_5_pct PASSED [ 87%]
+../tests/test_outputs.py::test_m4_trace_triage_cli_summarizes_slow_and_failing_stages PASSED [100%]
+
+============================== 8 passed in 28.94s ==============================

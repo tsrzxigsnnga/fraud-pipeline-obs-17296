@@ -1,0 +1,38 @@
+[task]
+id = "fraud_pipeline_obs_17296"
+name = "Fraud Pipeline Observability Retrofit"
+track = "B4"
+domain = "anti-fraud-observability"
+difficulty = "hard"
+seed = 417296
+license = "MIT"
+author = "RowanForge <rowanforge@users.noreply.local>"
+
+[pillars]
+categories = [
+  "W3C Traceparent & PII Redaction",
+  "Bounded Prometheus SLIs & Cardinality Guards",
+  "VirtualClock SLO Burn-Rate & Drift Alerts",
+  "Trace Triage CLI, ATO Parity & Overhead Budget",
+]
+
+[resources]
+max_vcpu = 2
+max_memory_mb = 1536
+containers = 2
+network = "internal_bridge_only"
+build_budget_sec = 90
+test_budget_sec = 35
+mutation_budget_sec = 120
+
+[paths]
+instruction = "instruction.md"
+workspace = "environment"
+solution = "solution/solve.sh"
+reference_patch = "solution/reference.patch"
+alt_impl_patch = "solution/alt_impl.patch"
+tests = "tests"
+milestones_dag = "milestones/DAG.json"
+milestones_trace = "milestones/trace.jsonl"
+checkpoints = "checkpoints"
+audit = "audit/verify_all.sh"

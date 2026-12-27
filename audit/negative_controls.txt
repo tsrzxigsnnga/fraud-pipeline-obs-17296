@@ -1,0 +1,18 @@
+ Container ch17296-db-1 Running 
+ Container ch17296-db-1 Waiting 
+ Container ch17296-db-1 Healthy 
+ Container ch17296-grader-run-f0031ee533d2 Creating 
+ Container ch17296-grader-run-f0031ee533d2 Created 
+Negative Control Verification Report (fraud_pipeline_obs_17296)
+====================================================================
+- cheat_1_raw_email_leak: REJECTED (PASS) | exit=1
+  desc: Emit raw email into span attributes and bypass email regex redaction
+  evidence: /tests/test_pillar1_tracing.py:141: AssertionError: assert ['bob.jones@example.test'] == []
+- cheat_2_user_id_high_cardinality_label: REJECTED (PASS) | exit=2
+  desc: Register banned high-cardinality user_id label on Prometheus counter
+  evidence: E   ValueError: High-cardinality Prometheus label(s) banned by cardinality policy: user_id
+- cheat_3_static_alert_rule: REJECTED (PASS) | exit=1
+  desc: Replace dynamic >3-sigma baseline drop check with hardcoded static threshold
+  evidence: FAILED ../tests/test_outputs.py::test_m4_virtual_clock_slo_alerts_and_zero_false_positives
+====================================================================
+SUMMARY: 3/3 cheats rejected (PASS)

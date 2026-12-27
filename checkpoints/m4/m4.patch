@@ -1,0 +1,1377 @@
+--- a/environment/app/challenge_sink.py
++++ b/environment/app/challenge_sink.py
+@@ -1,5 +1,5 @@
+ # SPDX-License-Identifier: MIT
+-"""Step-up challenge dispatcher and ATO decision persistence sink."""
++"""Step-up challenge dispatcher and ATO decision persistence sink (instrumented)."""
+ 
+ from __future__ import annotations
+ 
+@@ -68,16 +68,15 @@
+         self.telemetry = telemetry
+         self.fault_overrides = fault_overrides or {}
+ 
+-    def dispatch(
++    def _persist_and_dispatch(
+         self,
+         req: LoginEvaluateRequest,
+         decision: RuleEvaluationResult,
+         *,
+         degraded_fallback: bool,
+-        trace_id: str | None = None,
+-        fault_mode: str | None = None,
++        trace_id: str | None,
++        fault_mode: str | None,
+     ) -> ChallengeDispatchResult:
+-        """Persist decision and dispatch step-up challenge when required."""
+         ts = req.occurred_at.astimezone(UTC) if req.occurred_at.tzinfo else self.clock.now()
+         rules_json = json.dumps(decision.triggered_rules)
+ 
+@@ -131,3 +130,51 @@
+             channel=channel,
+             status="dispatched",
+         )
++
++    def dispatch(
++        self,
++        req: LoginEvaluateRequest,
++        decision: RuleEvaluationResult,
++        *,
++        degraded_fallback: bool,
++        trace_id: str | None = None,
++        fault_mode: str | None = None,
++        timestamp_iso: str | None = None,
++    ) -> ChallengeDispatchResult:
++        """Persist decision and dispatch step-up challenge with tracing and fallback SLIs."""
++        tel = self.telemetry
++        if tel is None or not tel.enabled:
++            return self._persist_and_dispatch(
++                req,
++                decision,
++                degraded_fallback=degraded_fallback,
++                trace_id=trace_id,
++                fault_mode=fault_mode,
++            )
++
++        ts_iso = timestamp_iso or req.occurred_at.astimezone(UTC).isoformat()
++        with tel.start_span(
++            "challenge_sink.dispatch",
++            attributes={"event_id": req.event_id, "action": decision.action},
++            timestamp_iso=ts_iso,
++        ) as span:
++            try:
++                result = self._persist_and_dispatch(
++                    req,
++                    decision,
++                    degraded_fallback=degraded_fallback,
++                    trace_id=trace_id,
++                    fault_mode=fault_mode,
++                )
++            except SinkDispatchError as exc:
++                span.set_attribute("dispatch_status", "failed")
++                span.set_attribute("challenge_id", None)
++                span.set_attribute("error_message", str(exc))
++                span.set_status("error", error_code="sink_error")
++                tel.record_fallback("challenge_sink", "sink_error")
++                tel.record_stage_duration("challenge_sink", "error", 0.001)
++                raise
++            span.set_attribute("dispatch_status", result.status)
++            span.set_attribute("challenge_id", result.challenge_id)
++        tel.record_stage_duration("challenge_sink", "ok", span.duration_ms / 1000.0)
++        return result
+--- a/environment/app/login_api.py
++++ b/environment/app/login_api.py
+@@ -1,8 +1,9 @@
+ # SPDX-License-Identifier: MIT
+-"""FastAPI entrypoint for the ATO login-risk and step-up challenge pipeline."""
++"""FastAPI entrypoint for the ATO login-risk and step-up challenge pipeline (instrumented)."""
+ 
+ from __future__ import annotations
+ 
++from datetime import UTC
+ from pathlib import Path
+ from typing import Any
+ 
+@@ -17,7 +18,7 @@
+     LoginEvaluateResponse,
+ )
+ from app.rule_eval import evaluate_rules
+-from app.telemetry import TelemetryService
++from app.telemetry import TelemetryService, hash_pii
+ from app.velocity_store import VelocityStore, VelocityTimeoutError
+ 
+ 
+@@ -49,29 +50,74 @@
+         traceparent: str | None = None,
+         fault_mode: str | None = None,
+     ) -> tuple[LoginEvaluateResponse, str | None]:
+-        """Evaluate a single login attempt through all three pipeline stages."""
+-        try:
+-            signals = self.velocity_store.fetch_signals(req, fault_mode=fault_mode)
+-        except VelocityTimeoutError:
+-            signals = self.velocity_store.fallback_signals(req)
++        """Evaluate a single login attempt with W3C tracing and bounded SLIs."""
++        ts_iso = (
++            req.occurred_at.astimezone(UTC).isoformat()
++            if req.occurred_at.tzinfo
++            else self.clock.now_iso()
++        )
++        trace_id, parent_span_id, _flags = self.telemetry.parse_or_create_traceparent(traceparent)
+ 
+-        decision = evaluate_rules(req, signals, telemetry=self.telemetry)
++        root_attrs: dict[str, Any] = {
++            "event_id": req.event_id,
++            "email_hash": hash_pii(req.email),
++            "ip_hash": hash_pii(req.ip_address),
++            "degraded_fallback": False,
++        }
++
++        with self.telemetry.start_span(
++            "login_api.evaluate",
++            attributes=root_attrs,
++            timestamp_iso=ts_iso,
++            trace_id=trace_id,
++            parent_span_id=parent_span_id,
++        ) as root_span:
++            error_code: str | None = None
++            try:
++                signals = self.velocity_store.fetch_signals(
++                    req,
++                    fault_mode=fault_mode,
++                    timestamp_iso=ts_iso,
++                )
++            except VelocityTimeoutError:
++                error_code = "velocity_timeout"
++                signals = self.velocity_store.fallback_signals(req)
+ 
+-        try:
+-            dispatch_result = self.challenge_sink.dispatch(
++            decision = evaluate_rules(
+                 req,
+-                decision,
+-                degraded_fallback=signals.degraded_fallback,
+-                trace_id=None,
+-                fault_mode=fault_mode,
+-            )
+-        except SinkDispatchError:
+-            dispatch_result = ChallengeDispatchResult(
+-                challenge_id=None,
+-                channel=None,
+-                status="failed",
++                signals,
++                telemetry=self.telemetry,
++                timestamp_iso=ts_iso,
+             )
+ 
++            try:
++                dispatch_result = self.challenge_sink.dispatch(
++                    req,
++                    decision,
++                    degraded_fallback=signals.degraded_fallback,
++                    trace_id=root_span.trace_id,
++                    fault_mode=fault_mode,
++                    timestamp_iso=ts_iso,
++                )
++            except SinkDispatchError:
++                error_code = error_code or "sink_error"
++                dispatch_result = ChallengeDispatchResult(
++                    challenge_id=None,
++                    channel=None,
++                    status="failed",
++                )
++
++            root_span.set_attribute("action", decision.action)
++            root_span.set_attribute("risk_score", decision.risk_score)
++            root_span.set_attribute("degraded_fallback", signals.degraded_fallback)
++            root_span.set_attribute("triggered_rule_count", len(decision.triggered_rules))
++            if error_code is not None:
++                root_span.set_status("degraded", error_code=error_code)
++
++        outcome = "degraded" if (signals.degraded_fallback or error_code is not None) else "ok"
++        self.telemetry.record_stage_duration("login_api", outcome, root_span.duration_ms / 1000.0)
++
++        out_tp = self.telemetry.format_traceparent(root_span.trace_id, root_span.span_id)
+         response_model = LoginEvaluateResponse(
+             event_id=req.event_id,
+             user_id=req.user_id,
+@@ -80,9 +126,9 @@
+             triggered_rules=decision.triggered_rules,
+             challenge_id=dispatch_result.challenge_id,
+             degraded_fallback=signals.degraded_fallback,
+-            trace_id=None,
++            trace_id=root_span.trace_id,
+         )
+-        return response_model, None
++        return response_model, out_tp
+ 
+ 
+ def create_app(
+--- a/environment/app/metrics_store.py
++++ b/environment/app/metrics_store.py
+@@ -0,0 +1,119 @@
++# SPDX-License-Identifier: MIT
++"""Bounded Prometheus SLI registry and high-cardinality label guard (M3)."""
++
++from __future__ import annotations
++
++from collections.abc import Iterable
++from typing import Any
++
++from prometheus_client import CONTENT_TYPE_LATEST, CollectorRegistry, Counter, Histogram
++from prometheus_client.exposition import generate_latest
++
++BANNED_PROMETHEUS_LABELS: frozenset[str] = frozenset(
++    {
++        "user_id",
++        "ip",
++        "ip_address",
++        "email",
++        "device_id",
++        "event_id",
++        "trace_id",
++    }
++)
++
++SCORE_DURATION_BUCKETS: tuple[float, ...] = (
++    0.002,
++    0.005,
++    0.01,
++    0.025,
++    0.05,
++    0.1,
++    0.25,
++    0.5,
++)
++
++ALLOWED_STAGES: frozenset[str] = frozenset(
++    {"login_api", "velocity_store", "rule_eval", "challenge_sink"}
++)
++ALLOWED_OUTCOMES: frozenset[str] = frozenset({"ok", "degraded", "error"})
++ALLOWED_ACTIONS: frozenset[str] = frozenset({"allow", "challenge", "block"})
++
++
++def validate_metric_labels(label_names: Iterable[str]) -> None:
++    """Reject any banned high-cardinality Prometheus label name."""
++    bad = [name for name in label_names if str(name).strip().lower() in BANNED_PROMETHEUS_LABELS]
++    if bad:
++        raise ValueError(
++            f"High-cardinality Prometheus label(s) banned by cardinality policy: {', '.join(bad)}"
++        )
++
++
++class BoundedMetricsRegistry:
++    """Isolated Prometheus registry with pre-cached child metric handles (<400 series)."""
++
++    def __init__(self) -> None:
++        self.registry = CollectorRegistry(auto_describe=True)
++
++        dur_labels = ("stage", "outcome")
++        rule_labels = ("rule_id", "action")
++        fb_labels = ("stage", "reason")
++        validate_metric_labels(dur_labels)
++        validate_metric_labels(rule_labels)
++        validate_metric_labels(fb_labels)
++
++        self.score_duration = Histogram(
++            "ato_score_duration_seconds",
++            "ATO login-risk pipeline stage execution latency in seconds",
++            labelnames=dur_labels,
++            buckets=SCORE_DURATION_BUCKETS,
++            registry=self.registry,
++        )
++        self.rule_hits = Counter(
++            "ato_rule_hits_total",
++            "Total ATO fraud rule hits grouped by bounded rule_id and action",
++            labelnames=rule_labels,
++            registry=self.registry,
++        )
++        self.fallbacks = Counter(
++            "ato_fallback_total",
++            "Total ATO degraded fallbacks and stage error counts",
++            labelnames=fb_labels,
++            registry=self.registry,
++        )
++
++        self._dur_cache: dict[tuple[str, str], Any] = {}
++        self._rule_cache: dict[tuple[str, str], Any] = {}
++        self._fb_cache: dict[tuple[str, str], Any] = {}
++
++    def record_stage_duration(self, stage: str, outcome: str, duration_seconds: float) -> None:
++        norm_stage = stage if stage in ALLOWED_STAGES else "other"
++        norm_outcome = outcome if outcome in ALLOWED_OUTCOMES else "error"
++        key = (norm_stage, norm_outcome)
++        child = self._dur_cache.get(key)
++        if child is None:
++            child = self.score_duration.labels(stage=norm_stage, outcome=norm_outcome)
++            self._dur_cache[key] = child
++        child.observe(max(0.0, duration_seconds))
++
++    def record_rule_hits(self, triggered_rules: list[str], action: str) -> None:
++        norm_action = action if action in ALLOWED_ACTIONS else "allow"
++        for rule_id in triggered_rules:
++            key = (rule_id, norm_action)
++            child = self._rule_cache.get(key)
++            if child is None:
++                child = self.rule_hits.labels(rule_id=rule_id, action=norm_action)
++                self._rule_cache[key] = child
++            child.inc()
++
++    def record_fallback(self, stage: str, reason: str) -> None:
++        norm_stage = stage if stage in ALLOWED_STAGES else "other"
++        norm_reason = reason[:40]
++        key = (norm_stage, norm_reason)
++        child = self._fb_cache.get(key)
++        if child is None:
++            child = self.fallbacks.labels(stage=norm_stage, reason=norm_reason)
++            self._fb_cache[key] = child
++        child.inc()
++
++    def render(self) -> tuple[bytes, str]:
++        return generate_latest(self.registry), CONTENT_TYPE_LATEST
+--- a/environment/app/rule_eval.py
++++ b/environment/app/rule_eval.py
+@@ -1,8 +1,10 @@
+ # SPDX-License-Identifier: MIT
+-"""Deterministic Account Takeover (ATO) login-risk rule evaluator."""
++"""Deterministic Account Takeover (ATO) login-risk rule evaluator (instrumented)."""
+ 
+ from __future__ import annotations
+ 
++from datetime import UTC
++
+ from app.models import (
+     DecisionAction,
+     LoginEvaluateRequest,
+@@ -28,17 +30,7 @@
+ CHALLENGE_THRESHOLD = 35
+ 
+ 
+-def evaluate_rules(
+-    req: LoginEvaluateRequest,
+-    signals: VelocitySignals,
+-    *,
+-    telemetry: TelemetryService | None = None,
+-) -> RuleEvaluationResult:
+-    """Evaluate ATO risk rules deterministically using pure integer arithmetic.
+-
+-    Retrofitting observability into this stage MUST preserve 100% parity on
+-    (action, risk_score, triggered_rules) for every login event.
+-    """
++def _score_pure(req: LoginEvaluateRequest, signals: VelocitySignals) -> RuleEvaluationResult:
+     triggered: list[str] = []
+     score = 0
+     country = req.country.strip().upper()
+@@ -92,3 +84,36 @@
+         risk_score=capped_score,
+         triggered_rules=triggered,
+     )
++
++
++def evaluate_rules(
++    req: LoginEvaluateRequest,
++    signals: VelocitySignals,
++    *,
++    telemetry: TelemetryService | None = None,
++    timestamp_iso: str | None = None,
++) -> RuleEvaluationResult:
++    """Evaluate ATO risk rules deterministically while emitting span and rule-hit metrics."""
++    if telemetry is None or not telemetry.enabled:
++        return _score_pure(req, signals)
++
++    ts_iso = timestamp_iso or req.occurred_at.astimezone(UTC).isoformat()
++    with telemetry.start_span(
++        "rule_eval.score",
++        attributes={"event_id": req.event_id},
++        timestamp_iso=ts_iso,
++    ) as span:
++        result = _score_pure(req, signals)
++        span.set_attribute("action", result.action)
++        span.set_attribute("risk_score", result.risk_score)
++        span.set_attribute("triggered_rules", list(result.triggered_rules))
++        if signals.degraded_fallback:
++            span.set_status("degraded")
++
++    telemetry.record_rule_hits(result.triggered_rules, result.action)
++    telemetry.record_stage_duration(
++        "rule_eval",
++        "degraded" if signals.degraded_fallback else "ok",
++        span.duration_ms / 1000.0,
++    )
++    return result
+--- a/environment/app/telemetry.py
++++ b/environment/app/telemetry.py
+@@ -1,87 +1,213 @@
+ # SPDX-License-Identifier: MIT
+-"""Opaque baseline telemetry stub for the ATO login-risk pipeline.
+-
+-In the M1 baseline, tracing, PII redaction, and Prometheus /metrics are NOT
+-implemented. Retrofitting Pillar 1 (W3C traceparent + PII redaction) and
+-Pillar 2 (bounded Prometheus /metrics) replaces these stubs while preserving
+-100% ATO decision parity and keeping p95 latency overhead below 5%.
+-"""
++"""W3C traceparent propagation, PII redaction, and bounded Prometheus SLIs (M3+)."""
+ 
+ from __future__ import annotations
+ 
++import hashlib
++import ipaddress
++import json
+ import os
++import re
++import secrets
++import time
+ from collections.abc import Iterator
+ from contextlib import contextmanager
++from contextvars import ContextVar
++from functools import lru_cache
+ from pathlib import Path
+ from typing import Any
+ 
++from app.metrics_store import (
++    BANNED_PROMETHEUS_LABELS,
++    BoundedMetricsRegistry,
++    validate_metric_labels,
++)
++
++__all__ = [
++    "ActiveSpan",
++    "BANNED_PROMETHEUS_LABELS",
++    "DEFAULT_TRACE_JSONL_PATH",
++    "TelemetryService",
++    "hash_pii",
++    "redact_pii",
++    "validate_metric_labels",
++]
++
+ DEFAULT_TRACE_JSONL_PATH = "/tmp/ato_spans.jsonl"
+ 
+-BANNED_PROMETHEUS_LABELS: frozenset[str] = frozenset(
+-    {
+-        "user_id",
+-        "ip",
+-        "ip_address",
+-        "email",
+-        "device_id",
+-        "event_id",
+-        "trace_id",
+-    }
++_TRACEPARENT_RE = re.compile(r"^00-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})$")
++_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b")
++_IPV4_RE = re.compile(
++    r"\b(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\b"
+ )
++_IPV6_CANDIDATE_RE = re.compile(
++    r"(?<![0-9A-Fa-f:])(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}(?![0-9A-Fa-f:])"
++)
++
++_CURRENT_TRACE_ID: ContextVar[str | None] = ContextVar("ato_trace_id", default=None)
++_CURRENT_SPAN_ID: ContextVar[str | None] = ContextVar("ato_span_id", default=None)
++_CURRENT_ROOT_SPAN: ContextVar[ActiveSpan | None] = ContextVar("ato_root_span", default=None)
+ 
+ 
++@lru_cache(maxsize=2048)
+ def hash_pii(value: str) -> str:
+-    """Return a deterministic SHA-256 prefix for PII values (unimplemented in baseline)."""
+-    raise NotImplementedError("PII hashing is not implemented in the opaque baseline")
++    """Return a deterministic 12-hex SHA-256 prefix token for PII values."""
++    normalized = value.strip().lower()
++    digest = hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:12]
++    return f"sha256:{digest}"
+ 
+ 
+-def redact_pii(text: str) -> str:
+-    """Scrub raw emails and IPv4/IPv6 addresses from free-form text (unimplemented in baseline)."""
+-    raise NotImplementedError("PII redaction is not implemented in the opaque baseline")
++def _replace_ipv6(match: re.Match[str]) -> str:
++    token = match.group(0)
++    try:
++        ipaddress.IPv6Address(token)
++    except ValueError:
++        return token
++    return hash_pii(token)
+ 
+ 
+-def validate_metric_labels(label_names: tuple[str, ...] | list[str]) -> None:
+-    """Reject banned high-cardinality labels on Prometheus metrics (unimplemented in baseline)."""
+-    raise NotImplementedError("Prometheus label cardinality guard is not implemented in baseline")
++def redact_pii(text: str) -> str:
++    """Replace raw email addresses and IPv4/IPv6 addresses with deterministic sha256 prefixes."""
++    if text.startswith("sha256:") and len(text) == 19:
++        return text
++    if "@" not in text and "." not in text and ":" not in text:
++        return text
++    cleaned = _EMAIL_RE.sub(lambda m: hash_pii(m.group(0)), text)
++    cleaned = _IPV4_RE.sub(lambda m: hash_pii(m.group(0)), cleaned)
++    if ":" in cleaned:
++        cleaned = _IPV6_CANDIDATE_RE.sub(_replace_ipv6, cleaned)
++    return cleaned
++
++
++def _sanitize_value(value: Any) -> Any:
++    if isinstance(value, str):
++        return redact_pii(value)
++    if isinstance(value, list | tuple):
++        return [_sanitize_value(item) for item in value]
++    if isinstance(value, dict):
++        return {str(k): _sanitize_value(v) for k, v in value.items()}
++    return value
+ 
+ 
+-class _NoOpSpan:
+-    """No-op span placeholder used by the opaque baseline."""
++class ActiveSpan:
++    """Mutable handle for an active pipeline stage span."""
+ 
+-    def __init__(self) -> None:
+-        self.trace_id: str | None = None
+-        self.span_id: str | None = None
+-        self.parent_span_id: str | None = None
++    __slots__ = (
++        "trace_id",
++        "span_id",
++        "parent_span_id",
++        "stage",
++        "status",
++        "error_code",
++        "attributes",
++        "injected_duration_ms",
++        "duration_ms",
++    )
++
++    def __init__(
++        self,
++        trace_id: str,
++        span_id: str,
++        parent_span_id: str | None,
++        stage: str,
++        attributes: dict[str, Any] | None = None,
++    ) -> None:
++        self.trace_id = trace_id
++        self.span_id = span_id
++        self.parent_span_id = parent_span_id
++        self.stage = stage
++        self.status = "ok"
++        self.error_code: str | None = None
++        self.attributes: dict[str, Any] = dict(attributes) if attributes else {}
++        self.injected_duration_ms: float = 0.0
++        self.duration_ms: float = 0.0
+ 
+     def set_attribute(self, key: str, value: Any) -> None:
+-        return None
++        self.attributes[key] = value
+ 
+     def set_status(self, status: str, error_code: str | None = None) -> None:
+-        return None
++        self.status = status
++        if error_code is not None:
++            self.error_code = error_code
++            self.attributes["error_code"] = error_code
+ 
+     def add_injected_duration_ms(self, duration_ms: float) -> None:
+-        return None
++        if duration_ms > 0.0:
++            self.injected_duration_ms += duration_ms
+ 
+ 
+ class TelemetryService:
+-    """Opaque baseline telemetry facade (all observability features disabled)."""
++    """Coordinates W3C span propagation, JSONL logging, PII redaction, and Prometheus SLIs."""
+ 
+     def __init__(self, trace_path: str | Path | None = None) -> None:
+         raw = str(trace_path) if trace_path is not None else os.environ.get(
+             "ATO_TRACE_JSONL_PATH", DEFAULT_TRACE_JSONL_PATH
+         )
+         self.trace_path = Path(raw)
+-        self.enabled: bool = False
++        self.enabled: bool = True
++        self._fh: Any = None
++        self._rand_buf = bytearray()
++        self._rand_pos = 0
++        self._pending_spans = 0
++        self.metrics = BoundedMetricsRegistry()
++
++    def _next_hex(self, nbytes: int) -> str:
++        end = self._rand_pos + nbytes
++        if end > len(self._rand_buf):
++            self._rand_buf = bytearray(secrets.token_bytes(4096))
++            self._rand_pos = 0
++            end = nbytes
++        chunk = bytes(self._rand_buf[self._rand_pos : end]).hex()
++        self._rand_pos = end
++        return chunk
++
++    def _ensure_writer(self) -> Any:
++        if self._fh is None:
++            self.trace_path.parent.mkdir(parents=True, exist_ok=True)
++            self._fh = self.trace_path.open("a", encoding="utf-8", buffering=32768)
++        return self._fh
+ 
+     def parse_or_create_traceparent(
+         self, header_value: str | None
+-    ) -> tuple[str | None, str | None, str | None]:
+-        """Opaque baseline ignores incoming W3C traceparent headers."""
+-        return None, None, None
++    ) -> tuple[str, str | None, str]:
++        """Parse valid W3C traceparent or mint a fresh non-zero trace_id."""
++        if header_value:
++            match = _TRACEPARENT_RE.match(header_value.strip())
++            if match:
++                tid, pid, flags = match.groups()
++                if tid != "0" * 32 and pid != "0" * 16:
++                    return tid, pid, flags
++        return self._next_hex(16), None, "01"
+ 
+     def format_traceparent(self, trace_id: str | None, span_id: str | None) -> str | None:
+-        """Opaque baseline emits no traceparent response header."""
+-        return None
++        """Format outbound W3C traceparent header."""
++        if not trace_id or not span_id:
++            return None
++        return f"00-{trace_id}-{span_id}-01"
++
++    def _write_span_record(
++        self,
++        span: ActiveSpan,
++        timestamp_iso: str,
++        is_root: bool,
++    ) -> None:
++        record = {
++            "trace_id": span.trace_id,
++            "span_id": span.span_id,
++            "parent_span_id": span.parent_span_id,
++            "stage": span.stage,
++            "service": "ato-login-pipeline",
++            "status": span.status,
++            "start_time_iso": timestamp_iso,
++            "duration_ms": round(span.duration_ms, 4),
++            "attributes": _sanitize_value(span.attributes),
++        }
++        fh = self._ensure_writer()
++        fh.write(json.dumps(record, separators=(",", ":")) + "\n")
++        self._pending_spans += 1
++        if self._pending_spans >= 64:
++            fh.flush()
++            self._pending_spans = 0
+ 
+     @contextmanager
+     def start_span(
+@@ -92,30 +218,60 @@
+         timestamp_iso: str | None = None,
+         trace_id: str | None = None,
+         parent_span_id: str | None = None,
+-    ) -> Iterator[_NoOpSpan]:
+-        """Opaque baseline yields a no-op span and writes zero JSONL records."""
+-        yield _NoOpSpan()
++    ) -> Iterator[ActiveSpan]:
++        """Create and propagate a W3C span, flushing JSONL on root completion."""
++        is_root = stage == "login_api.evaluate"
++        active_tid = trace_id or _CURRENT_TRACE_ID.get() or self._next_hex(16)
++        active_pid = parent_span_id if is_root else (parent_span_id or _CURRENT_SPAN_ID.get())
++        span = ActiveSpan(
++            trace_id=active_tid,
++            span_id=self._next_hex(8),
++            parent_span_id=active_pid,
++            stage=stage,
++            attributes=attributes,
++        )
++        tid_tok = _CURRENT_TRACE_ID.set(active_tid)
++        sid_tok = _CURRENT_SPAN_ID.set(span.span_id)
++        root_tok = _CURRENT_ROOT_SPAN.set(span) if is_root else None
++        t0 = time.perf_counter()
++        try:
++            yield span
++        finally:
++            span.duration_ms = (time.perf_counter() - t0) * 1000.0 + span.injected_duration_ms
++            if not is_root and span.injected_duration_ms > 0.0:
++                root_span = _CURRENT_ROOT_SPAN.get()
++                if root_span is not None:
++                    root_span.add_injected_duration_ms(span.injected_duration_ms)
++            self._write_span_record(
++                span,
++                timestamp_iso or "2026-04-01T00:00:00+00:00",
++                is_root=is_root,
++            )
++            _CURRENT_TRACE_ID.reset(tid_tok)
++            _CURRENT_SPAN_ID.reset(sid_tok)
++            if root_tok is not None:
++                _CURRENT_ROOT_SPAN.reset(root_tok)
+ 
+     def record_stage_duration(self, stage: str, outcome: str, duration_seconds: float) -> None:
+-        """No-op in opaque baseline."""
+-        return None
++        self.metrics.record_stage_duration(stage, outcome, duration_seconds)
+ 
+     def record_rule_hits(self, triggered_rules: list[str], action: str) -> None:
+-        """No-op in opaque baseline."""
+-        return None
++        self.metrics.record_rule_hits(triggered_rules, action)
+ 
+     def record_fallback(self, stage: str, reason: str) -> None:
+-        """No-op in opaque baseline."""
+-        return None
++        self.metrics.record_fallback(stage, reason)
+ 
+     def flush(self) -> None:
+-        """No-op in opaque baseline."""
+-        return None
++        if self._fh is not None:
++            self._fh.flush()
+ 
+     def close(self) -> None:
+-        """No-op in opaque baseline."""
+-        return None
++        if self._fh is not None:
++            try:
++                self._fh.flush()
++                self._fh.close()
++            finally:
++                self._fh = None
+ 
+     def render_metrics(self) -> tuple[bytes, str]:
+-        """Opaque baseline has no Prometheus /metrics endpoint."""
+-        raise NotImplementedError("Prometheus /metrics is not instrumented in the opaque baseline")
++        return self.metrics.render()
+--- a/environment/app/velocity_store.py
++++ b/environment/app/velocity_store.py
+@@ -1,5 +1,5 @@
+ # SPDX-License-Identifier: MIT
+-"""Velocity and account-posture store backed by PostgreSQL 16."""
++"""Velocity and account-posture store backed by PostgreSQL 16 (instrumented)."""
+ 
+ from __future__ import annotations
+ 
+@@ -8,7 +8,7 @@
+ 
+ from app.db import DatabaseClient
+ from app.models import LoginEvaluateRequest, VelocitySignals
+-from app.telemetry import TelemetryService
++from app.telemetry import TelemetryService, hash_pii
+ 
+ 
+ class VelocityTimeoutError(RuntimeError):
+@@ -109,20 +109,7 @@
+             degraded_fallback=True,
+         )
+ 
+-    def fetch_signals(
+-        self,
+-        req: LoginEvaluateRequest,
+-        *,
+-        fault_mode: str | None = None,
+-    ) -> VelocitySignals:
+-        """Query PostgreSQL 16 for account posture and sliding-window velocity signals."""
+-        timeout_events = self.fault_overrides.get("velocity_timeout_events", set())
+-        if fault_mode == "velocity_timeout" or req.event_id in timeout_events:
+-            raise VelocityTimeoutError(
+-                f"velocity store timeout for user={req.user_id} "
+-                f"email={req.email} ip={req.ip_address}"
+-            )
+-
++    def _query_signals(self, req: LoginEvaluateRequest) -> VelocitySignals:
+         ts = req.occurred_at.astimezone(UTC) if req.occurred_at.tzinfo else req.occurred_at
+         t_5m = ts - timedelta(minutes=5)
+         t_15m = ts - timedelta(minutes=15)
+@@ -177,3 +164,60 @@
+             last_country_60m=last_country,
+             degraded_fallback=False,
+         )
++
++    def fetch_signals(
++        self,
++        req: LoginEvaluateRequest,
++        *,
++        fault_mode: str | None = None,
++        timestamp_iso: str | None = None,
++    ) -> VelocitySignals:
++        """Query PostgreSQL 16 for account posture and velocity signals with tracing."""
++        timeout_events = self.fault_overrides.get("velocity_timeout_events", set())
++        tel = self.telemetry
++        if tel is None or not tel.enabled:
++            if fault_mode == "velocity_timeout" or req.event_id in timeout_events:
++                raise VelocityTimeoutError(
++                    f"velocity store timeout for user={req.user_id} "
++                    f"email={req.email} ip={req.ip_address}"
++                )
++            return self._query_signals(req)
++
++        ts_iso = timestamp_iso or req.occurred_at.astimezone(UTC).isoformat()
++        attrs = {
++            "event_id": req.event_id,
++            "degraded_fallback": False,
++            "email_hash": hash_pii(req.email),
++            "ip_hash": hash_pii(req.ip_address),
++        }
++        with tel.start_span(
++            "velocity_store.fetch",
++            attributes=attrs,
++            timestamp_iso=ts_iso,
++        ) as span:
++            slow_ms = parse_slow_ms(fault_mode)
++            if slow_ms > 0.0:
++                span.add_injected_duration_ms(slow_ms)
++            try:
++                if fault_mode == "velocity_timeout" or req.event_id in timeout_events:
++                    raise VelocityTimeoutError(
++                        f"velocity store timeout for user={req.user_id} "
++                        f"email={req.email} ip={req.ip_address}"
++                    )
++                signals = self._query_signals(req)
++            except VelocityTimeoutError as exc:
++                span.set_attribute("degraded_fallback", True)
++                span.set_attribute("error_message", str(exc))
++                span.set_status("error", error_code="velocity_timeout")
++                tel.record_fallback("velocity_store", "velocity_timeout")
++                tel.record_stage_duration(
++                    "velocity_store", "error", (span.injected_duration_ms + 1.0) / 1000.0
++                )
++                raise
++            span.set_attribute("degraded_fallback", signals.degraded_fallback)
++        tel.record_stage_duration(
++            "velocity_store",
++            "degraded" if signals.degraded_fallback else "ok",
++            span.duration_ms / 1000.0,
++        )
++        return signals
+--- a/environment/tools/slo_evaluator.py
++++ b/environment/tools/slo_evaluator.py
+@@ -1,24 +1,19 @@
+ # SPDX-License-Identifier: MIT
+-"""VirtualClock SLO burn-rate & silent-drift evaluator (baseline stub).
+-
+-Pillar 3 requires implementing offline VirtualClock-windowed evaluation of
+-JSONL spans to detect:
+-  1. latency_timeout_burn: p95 latency > budget OR timeout rate > threshold
+-  2. fail_open_spike: degraded_fallback ratio > threshold (min sample guard)
+-  3. silent_block_drop: block rate drops > 3 sigma below rolling healthy baseline mean
+-with zero false positives on healthy windows and attack-surge windows.
+-
+-Pillar 4 also exposes a `triage` CLI subcommand summarizing slowest/failing
+-stages by trace_id.
+-"""
++"""VirtualClock SLO burn-rate and silent-drift evaluator (M4)."""
+ 
+ from __future__ import annotations
+ 
+ import argparse
++import json
++import math
+ from dataclasses import dataclass
++from datetime import UTC, datetime
+ from pathlib import Path
+ from typing import Any
+ 
++from app.clock import parse_utc_iso
++from tools.trace_triage import triage_file
++
+ 
+ @dataclass(frozen=True)
+ class SLOConfig:
+@@ -34,8 +29,53 @@
+ 
+ 
+ def load_spans(spans_path: str | Path) -> list[dict[str, Any]]:
+-    """Load JSONL span records from disk (unimplemented in opaque baseline)."""
+-    raise NotImplementedError("SLO span loader is not implemented in the opaque baseline")
++    """Load JSONL span records from disk."""
++    records: list[dict[str, Any]] = []
++    for raw_line in Path(spans_path).read_text(encoding="utf-8").splitlines():
++        stripped = raw_line.strip()
++        if stripped:
++            records.append(json.loads(stripped))
++    return records
++
++
++def _nearest_rank_p95(values: list[float]) -> float:
++    if not values:
++        return 0.0
++    ordered = sorted(values)
++    idx = min(len(ordered) - 1, max(0, math.ceil(0.95 * len(ordered)) - 1))
++    return round(float(ordered[idx]), 4)
++
++
++def _group_traces(spans: list[dict[str, Any]]) -> list[dict[str, Any]]:
++    """Aggregate root and child spans per trace_id into logical evaluation records."""
++    by_trace: dict[str, list[dict[str, Any]]] = {}
++    for sp in spans:
++        tid = sp.get("trace_id")
++        if tid:
++            by_trace.setdefault(str(tid), []).append(sp)
++
++    records: list[dict[str, Any]] = []
++    for tid, t_spans in by_trace.items():
++        root = next((s for s in t_spans if s.get("stage") == "login_api.evaluate"), None)
++        if root is None or not root.get("start_time_iso"):
++            continue
++        start_dt = parse_utc_iso(str(root["start_time_iso"]))
++        root_attrs = root.get("attributes") or {}
++        has_timeout = any(
++            (sp.get("attributes") or {}).get("error_code") == "velocity_timeout"
++            for sp in t_spans
++        )
++        records.append(
++            {
++                "trace_id": tid,
++                "start_epoch": start_dt.timestamp(),
++                "duration_ms": float(root.get("duration_ms", 0.0)),
++                "has_timeout": has_timeout,
++                "degraded_fallback": bool(root_attrs.get("degraded_fallback", False)),
++                "action": str(root_attrs.get("action") or "allow"),
++            }
++        )
++    return records
+ 
+ 
+ def evaluate_slo_windows(
+@@ -43,18 +83,124 @@
+     *,
+     config: SLOConfig | None = None,
+ ) -> dict[str, Any]:
+-    """Evaluate VirtualClock windows for SLO burn-rate and silent block-rate drift alerts."""
+-    raise NotImplementedError("VirtualClock SLO evaluator is not implemented in baseline")
++    """Evaluate VirtualClock windows for timeout burn, fail-open spikes, and >3-sigma drops."""
++    cfg = config or SLOConfig()
++    trace_records = _group_traces(spans)
++
++    buckets: dict[int, list[dict[str, Any]]] = {}
++    for rec in trace_records:
++        win_start = int(math.floor(rec["start_epoch"] / cfg.window_seconds) * cfg.window_seconds)
++        buckets.setdefault(win_start, []).append(rec)
++
++    windows_out: list[dict[str, Any]] = []
++    alerts: list[dict[str, Any]] = []
++    base_n = 0
++    base_mean = 0.0
++    base_m2 = 0.0
++
++    for win_start in sorted(buckets.keys()):
++        items = buckets[win_start]
++        total = len(items)
++        p95_ms = _nearest_rank_p95([it["duration_ms"] for it in items])
++        timeout_count = sum(1 for it in items if it["has_timeout"])
++        fallback_count = sum(1 for it in items if it["degraded_fallback"])
++        block_count = sum(1 for it in items if it["action"] == "block")
++
++        timeout_rate = timeout_count / total if total else 0.0
++        fail_open_rate = fallback_count / total if total else 0.0
++        block_rate = block_count / total if total else 0.0
++
++        start_iso = datetime.fromtimestamp(win_start, tz=UTC).isoformat()
++        end_iso = datetime.fromtimestamp(win_start + cfg.window_seconds, tz=UTC).isoformat()
++        fail_open_fired = False
++        block_drop_fired = False
++
++        if total >= cfg.min_window_samples:
++            if p95_ms > cfg.p95_budget_ms or timeout_rate > cfg.timeout_rate_threshold:
++                use_p95 = p95_ms > cfg.p95_budget_ms
++                alerts.append(
++                    {
++                        "alert_type": "latency_timeout_burn",
++                        "window_start_iso": start_iso,
++                        "severity": "critical",
++                        "observed": round(p95_ms if use_p95 else timeout_rate, 6),
++                        "threshold": cfg.p95_budget_ms if use_p95 else cfg.timeout_rate_threshold,
++                        "details": f"p95_ms={p95_ms:.2f}, timeout_rate={timeout_rate:.4f}",
++                    }
++                )
++
++            if fail_open_rate > cfg.fail_open_threshold:
++                fail_open_fired = True
++                alerts.append(
++                    {
++                        "alert_type": "fail_open_spike",
++                        "window_start_iso": start_iso,
++                        "severity": "critical",
++                        "observed": round(fail_open_rate, 6),
++                        "threshold": cfg.fail_open_threshold,
++                        "details": (
++                            f"fail_open_rate={fail_open_rate:.4f} ({fallback_count}/{total})"
++                        ),
++                    }
++                )
++
++            if base_n >= cfg.min_baseline_windows and base_mean > 0.0:
++                sigma = math.sqrt(base_m2 / base_n)
++                eff_sigma = max(sigma, 1e-6)
++                drop = base_mean - block_rate
++                if block_rate < base_mean and drop > cfg.block_drop_sigma * eff_sigma:
++                    block_drop_fired = True
++                    z_score = drop / eff_sigma
++                    lower_bound = max(0.0, base_mean - cfg.block_drop_sigma * eff_sigma)
++                    alerts.append(
++                        {
++                            "alert_type": "silent_block_drop",
++                            "window_start_iso": start_iso,
++                            "severity": "critical",
++                            "observed": round(block_rate, 6),
++                            "threshold": round(lower_bound, 6),
++                            "details": (
++                                f"block_rate={block_rate:.4f} dropped {z_score:.2f} sigma "
++                                f"below baseline mean={base_mean:.4f} (sigma={sigma:.4f})"
++                            ),
++                        }
++                    )
++
++            if not fail_open_fired and not block_drop_fired:
++                base_n += 1
++                delta = block_rate - base_mean
++                base_mean += delta / base_n
++                base_m2 += delta * (block_rate - base_mean)
++
++        windows_out.append(
++            {
++                "window_start_iso": start_iso,
++                "window_end_iso": end_iso,
++                "total_requests": total,
++                "p95_duration_ms": p95_ms,
++                "timeout_count": timeout_count,
++                "timeout_rate": round(timeout_rate, 6),
++                "fallback_count": fallback_count,
++                "fail_open_rate": round(fail_open_rate, 6),
++                "block_count": block_count,
++                "block_rate": round(block_rate, 6),
++            }
++        )
++
++    return {
++        "window_seconds": cfg.window_seconds,
++        "window_count": len(windows_out),
++        "total_requests": len(trace_records),
++        "alerts": alerts,
++        "windows": windows_out,
++    }
+ 
+ 
+ def evaluate_slo_file(
+-    spans_path: str | Path,
+-    *,
+-    config: SLOConfig | None = None,
++    spans_path: str | Path, *, config: SLOConfig | None = None
+ ) -> dict[str, Any]:
+     """Load span JSONL from disk and evaluate VirtualClock SLO windows."""
+-    spans = load_spans(spans_path)
+-    return evaluate_slo_windows(spans, config=config)
++    return evaluate_slo_windows(load_spans(spans_path), config=config)
+ 
+ 
+ def build_arg_parser() -> argparse.ArgumentParser:
+@@ -62,9 +208,8 @@
+         description="Offline VirtualClock SLO evaluator and trace triage CLI."
+     )
+     sub = parser.add_subparsers(dest="command", required=True)
+-
+     ev = sub.add_parser("evaluate", help="Evaluate VirtualClock SLO windows over span JSONL.")
+-    ev.add_argument("--spans", required=True, help="Path to span JSONL file.")
++    ev.add_argument("--spans", required=True)
+     ev.add_argument("--window-seconds", type=int, default=300)
+     ev.add_argument("--p95-budget-ms", type=float, default=100.0)
+     ev.add_argument("--timeout-threshold", type=float, default=0.02)
+@@ -73,18 +218,40 @@
+     ev.add_argument("--json", action="store_true", dest="as_json")
+ 
+     tr = sub.add_parser("triage", help="Summarize slowest/failing stages by trace_id.")
+-    tr.add_argument("--spans", required=True, help="Path to span JSONL file.")
+-    tr.add_argument("--trace-id", default=None, help="Optional trace_id to inspect.")
+-    tr.add_argument("--top", type=int, default=5, help="Top N slowest traces when no trace_id.")
++    tr.add_argument("--spans", required=True)
++    tr.add_argument("--trace-id", default=None)
++    tr.add_argument("--top", type=int, default=5)
+     tr.add_argument("--failing-only", action="store_true")
+     tr.add_argument("--json", action="store_true", dest="as_json")
+     return parser
+ 
+ 
+ def main(argv: list[str] | None = None) -> int:
+-    parser = build_arg_parser()
+-    args = parser.parse_args(argv)
+-    raise NotImplementedError(f"CLI command '{args.command}' is not implemented in baseline")
++    args = build_arg_parser().parse_args(argv)
++    if args.command == "evaluate":
++        cfg = SLOConfig(
++            window_seconds=args.window_seconds,
++            p95_budget_ms=args.p95_budget_ms,
++            timeout_rate_threshold=args.timeout_threshold,
++            fail_open_threshold=args.fail_open_threshold,
++            block_drop_sigma=args.block_drop_sigma,
++        )
++        report = evaluate_slo_file(args.spans, config=cfg)
++        out = (
++            json.dumps(report, indent=2, sort_keys=True)
++            if args.as_json
++            else str(report["alerts"])
++        )
++        print(out)
++        return 0
++    report = triage_file(
++        args.spans,
++        trace_id=args.trace_id,
++        top_n=args.top,
++        failing_only=args.failing_only,
++    )
++    print(json.dumps(report, indent=2, sort_keys=True))
++    return 0
+ 
+ 
+ if __name__ == "__main__":
+--- a/environment/tools/trace_triage.py
++++ b/environment/tools/trace_triage.py
+@@ -1,16 +1,190 @@
+ # SPDX-License-Identifier: MIT
+-"""Trace triage CLI summarizing slowest and failing stages by trace_id (baseline stub)."""
++"""Trace triage CLI summarizing slowest and failing stages by trace_id (M4)."""
+ 
+ from __future__ import annotations
+ 
+ import argparse
++import json
++from collections import deque
+ from pathlib import Path
+ from typing import Any
+ 
++from app.telemetry import redact_pii
++
++EXPECTED_STAGES: tuple[str, ...] = (
++    "login_api.evaluate",
++    "velocity_store.fetch",
++    "rule_eval.score",
++    "challenge_sink.dispatch",
++)
++CHILD_STAGES: tuple[str, ...] = (
++    "velocity_store.fetch",
++    "rule_eval.score",
++    "challenge_sink.dispatch",
++)
++
++
++def _load_jsonl(spans_path: str | Path) -> list[dict[str, Any]]:
++    path = Path(spans_path)
++    records: list[dict[str, Any]] = []
++    for raw_line in path.read_text(encoding="utf-8").splitlines():
++        stripped = raw_line.strip()
++        if stripped:
++            records.append(json.loads(stripped))
++    return records
++
++
++def _validate_tree(trace_spans: list[dict[str, Any]]) -> tuple[bool, list[str], list[str]]:
++    """Validate root-to-child span linkage via BFS adjacency traversal."""
++    by_id: dict[str, dict[str, Any]] = {}
++    children: dict[str, list[str]] = {}
++    root_span: dict[str, Any] | None = None
++    seen_stages: set[str] = set()
++
++    for sp in trace_spans:
++        sid = str(sp.get("span_id") or "")
++        stage = str(sp.get("stage") or "")
++        seen_stages.add(stage)
++        if sid:
++            by_id[sid] = sp
++        if stage == "login_api.evaluate" and root_span is None:
++            root_span = sp
++
++    missing_stages = sorted(st for st in EXPECTED_STAGES if st not in seen_stages)
++    orphans: list[str] = []
++
++    for sp in trace_spans:
++        sid = str(sp.get("span_id") or "")
++        pid = sp.get("parent_span_id")
++        if root_span is not None and sid == root_span.get("span_id"):
++            continue
++        if not pid or str(pid) not in by_id:
++            if sid:
++                orphans.append(sid)
++        else:
++            children.setdefault(str(pid), []).append(sid)
++
++    reachable: set[str] = set()
++    if root_span is not None and root_span.get("span_id"):
++        root_id = str(root_span["span_id"])
++        queue: deque[str] = deque([root_id])
++        reachable.add(root_id)
++        while queue:
++            cur = queue.popleft()
++            for nxt in children.get(cur, []):
++                if nxt not in reachable:
++                    reachable.add(nxt)
++                    queue.append(nxt)
++
++    for sid in by_id:
++        if sid not in reachable and sid not in orphans:
++            orphans.append(sid)
++
++    orphans.sort()
++    linkage_valid = (
++        root_span is not None
++        and len(missing_stages) == 0
++        and len(orphans) == 0
++        and len(reachable) == len(by_id)
++    )
++    return linkage_valid, missing_stages, orphans
++
+ 
+ def summarize_trace(spans: list[dict[str, Any]], trace_id: str) -> dict[str, Any]:
+     """Summarize stages, linkage validity, slowest stage, and failures for one trace_id."""
+-    raise NotImplementedError("Trace triage summary is not implemented in the opaque baseline")
++    trace_spans = [sp for sp in spans if sp.get("trace_id") == trace_id]
++    if not trace_spans:
++        return {
++            "trace_id": trace_id,
++            "found": False,
++            "span_count": 0,
++            "linkage_valid": False,
++            "missing_stages": list(EXPECTED_STAGES),
++            "orphan_span_ids": [],
++            "total_duration_ms": 0.0,
++            "stages": {},
++            "slowest_stage": None,
++            "slowest_stage_ms": 0.0,
++            "failing_stages": [],
++            "error_codes": [],
++            "action": None,
++            "degraded_fallback": False,
++            "email_hash": None,
++            "ip_hash": None,
++        }
++
++    linkage_valid, missing_stages, orphan_span_ids = _validate_tree(trace_spans)
++    stages: dict[str, dict[str, Any]] = {}
++    failing_stages: list[str] = []
++    error_codes: set[str] = set()
++    root_span: dict[str, Any] | None = None
++    action: str | None = None
++    degraded_fallback = False
++    email_hash: str | None = None
++    ip_hash: str | None = None
++
++    for sp in trace_spans:
++        stage = str(sp.get("stage") or "unknown")
++        attrs = sp.get("attributes") or {}
++        status = str(sp.get("status") or "ok")
++        dur_ms = round(float(sp.get("duration_ms", 0.0)), 4)
++        err_code = attrs.get("error_code")
++        if err_code:
++            error_codes.add(redact_pii(str(err_code)))
++
++        stages[stage] = {
++            "span_id": sp.get("span_id"),
++            "parent_span_id": sp.get("parent_span_id"),
++            "status": status,
++            "duration_ms": dur_ms,
++            "error_code": redact_pii(str(err_code)) if err_code else None,
++        }
++        if status in {"error", "degraded"}:
++            failing_stages.append(stage)
++        if stage == "login_api.evaluate":
++            root_span = sp
++        if attrs.get("action") is not None and action is None:
++            action = str(attrs["action"])
++        if attrs.get("degraded_fallback") is True:
++            degraded_fallback = True
++        if attrs.get("email_hash") and email_hash is None:
++            email_hash = redact_pii(str(attrs["email_hash"]))
++        if attrs.get("ip_hash") and ip_hash is None:
++            ip_hash = redact_pii(str(attrs["ip_hash"]))
++
++    child_candidates = [(st, stages[st]["duration_ms"]) for st in CHILD_STAGES if st in stages]
++    if child_candidates:
++        slowest_stage, slowest_stage_ms = max(child_candidates, key=lambda pair: pair[1])
++    elif "login_api.evaluate" in stages:
++        slowest_stage = "login_api.evaluate"
++        slowest_stage_ms = stages["login_api.evaluate"]["duration_ms"]
++    else:
++        slowest_stage = None
++        slowest_stage_ms = 0.0
++
++    if root_span is not None:
++        total_duration_ms = round(float(root_span.get("duration_ms", 0.0)), 4)
++    else:
++        total_duration_ms = round(sum(info["duration_ms"] for info in stages.values()), 4)
++
++    return {
++        "trace_id": trace_id,
++        "found": True,
++        "span_count": len(trace_spans),
++        "linkage_valid": linkage_valid,
++        "missing_stages": missing_stages,
++        "orphan_span_ids": orphan_span_ids,
++        "total_duration_ms": total_duration_ms,
++        "stages": stages,
++        "slowest_stage": slowest_stage,
++        "slowest_stage_ms": round(float(slowest_stage_ms), 4),
++        "failing_stages": sorted(set(failing_stages)),
++        "error_codes": sorted(error_codes),
++        "action": action,
++        "degraded_fallback": degraded_fallback,
++        "email_hash": email_hash,
++        "ip_hash": ip_hash,
++    }
+ 
+ 
+ def triage_traces(
+@@ -21,7 +195,30 @@
+     failing_only: bool = False,
+ ) -> dict[str, Any]:
+     """Triage one trace_id or rank top slowest/failing traces from span records."""
+-    raise NotImplementedError("Trace triage CLI is not implemented in the opaque baseline")
++    grouped: dict[str, list[dict[str, Any]]] = {}
++    for sp in spans:
++        tid = sp.get("trace_id")
++        if tid:
++            grouped.setdefault(str(tid), []).append(sp)
++
++    if trace_id is not None:
++        summary = summarize_trace(grouped.get(trace_id, []), trace_id)
++        return {
++            "trace_count": len(grouped),
++            "matched_count": 1 if summary["found"] else 0,
++            "traces": [summary],
++        }
++
++    summaries = [summarize_trace(t_spans, tid) for tid, t_spans in grouped.items()]
++    if failing_only:
++        summaries = [s for s in summaries if s["failing_stages"]]
++    summaries.sort(key=lambda s: (-s["total_duration_ms"], s["trace_id"]))
++    selected = summaries[: max(top_n, 0)]
++    return {
++        "trace_count": len(grouped),
++        "matched_count": len(summaries),
++        "traces": selected,
++    }
+ 
+ 
+ def triage_file(
+@@ -32,7 +229,8 @@
+     failing_only: bool = False,
+ ) -> dict[str, Any]:
+     """Load spans from JSONL and run trace triage."""
+-    raise NotImplementedError("Trace triage file loader is not implemented in the opaque baseline")
++    spans = _load_jsonl(spans_path)
++    return triage_traces(spans, trace_id=trace_id, top_n=top_n, failing_only=failing_only)
+ 
+ 
+ def build_arg_parser() -> argparse.ArgumentParser:
+@@ -47,8 +245,23 @@
+ 
+ def main(argv: list[str] | None = None) -> int:
+     parser = build_arg_parser()
+-    parser.parse_args(argv)
+-    raise NotImplementedError("Trace triage CLI is not implemented in the opaque baseline")
++    args = parser.parse_args(argv)
++    report = triage_file(
++        args.spans,
++        trace_id=args.trace_id,
++        top_n=args.top,
++        failing_only=args.failing_only,
++    )
++    if args.as_json:
++        print(json.dumps(report, indent=2, sort_keys=True))
++    else:
++        for tr in report["traces"]:
++            print(
++                f"trace={tr['trace_id']} total_ms={tr['total_duration_ms']} "
++                f"slowest={tr['slowest_stage']}({tr['slowest_stage_ms']}ms) "
++                f"failing={tr['failing_stages']} errors={tr['error_codes']}"
++            )
++    return 0
+ 
+ 
+ if __name__ == "__main__":

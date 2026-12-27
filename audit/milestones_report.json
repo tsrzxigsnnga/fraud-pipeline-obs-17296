@@ -1,0 +1,98 @@
+{
+  "acyclic": true,
+  "checkpoints": {
+    "m1": {
+      "checkpoint_dir": "/root/wave2_builds/17296/fraud_pipeline_obs_17296/checkpoints/m1",
+      "exists": true,
+      "script": "/root/wave2_builds/17296/fraud_pipeline_obs_17296/checkpoints/m1/verify.sh"
+    },
+    "m2": {
+      "checkpoint_dir": "/root/wave2_builds/17296/fraud_pipeline_obs_17296/checkpoints/m2",
+      "exists": true,
+      "script": "/root/wave2_builds/17296/fraud_pipeline_obs_17296/checkpoints/m2/verify.sh"
+    },
+    "m3": {
+      "checkpoint_dir": "/root/wave2_builds/17296/fraud_pipeline_obs_17296/checkpoints/m3",
+      "exists": true,
+      "script": "/root/wave2_builds/17296/fraud_pipeline_obs_17296/checkpoints/m3/verify.sh"
+    },
+    "m4": {
+      "checkpoint_dir": "/root/wave2_builds/17296/fraud_pipeline_obs_17296/checkpoints/m4",
+      "exists": true,
+      "script": "/root/wave2_builds/17296/fraud_pipeline_obs_17296/checkpoints/m4/verify.sh"
+    }
+  },
+  "cycle_nodes": [],
+  "dag_path": "/root/wave2_builds/17296/fraud_pipeline_obs_17296/milestones/DAG.json",
+  "errors": [],
+  "milestone_count": 4,
+  "replay_executed": true,
+  "replay_results": {
+    "m1": {
+      "duration_ms": 5554.34,
+      "exit_code": 0,
+      "passed": true,
+      "script": "/root/wave2_builds/17296/fraud_pipeline_obs_17296/checkpoints/m1/verify.sh",
+      "stderr_tail": " Container ch17296-db-1 Running \n Container ch17296-db-1 Waiting \n Container ch17296-db-1 Healthy \n Container ch17296-db-1 Running \n Container ch17296-db-1 Waiting \n Container ch17296-db-1 Healthy \n Container ch17296-grader-run-92f1aeaa0b25 Creating \n Container ch17296-grader-run-92f1aeaa0b25 Created \n",
+      "stdout_tail": ".                                                                        [100%]\n1 passed, 7 deselected in 2.55s\nM1 boundary check OK: M2-M4 unimplemented in opaque baseline\n"
+    },
+    "m2": {
+      "duration_ms": 5256.89,
+      "exit_code": 0,
+      "passed": true,
+      "script": "/root/wave2_builds/17296/fraud_pipeline_obs_17296/checkpoints/m2/verify.sh",
+      "stderr_tail": " Container ch17296-db-1 Running \n Container ch17296-db-1 Waiting \n Container ch17296-db-1 Healthy \n Container ch17296-db-1 Running \n Container ch17296-db-1 Waiting \n Container ch17296-db-1 Healthy \n Container ch17296-grader-run-be57c75df7ec Creating \n Container ch17296-grader-run-be57c75df7ec Created \n",
+      "stdout_tail": "...                                                                      [100%]\n3 passed, 5 deselected in 2.42s\nM2 boundary check OK: M3 /metrics not yet enabled\n"
+    },
+    "m3": {
+      "duration_ms": 22531.34,
+      "exit_code": 0,
+      "passed": true,
+      "script": "/root/wave2_builds/17296/fraud_pipeline_obs_17296/checkpoints/m3/verify.sh",
+      "stderr_tail": " Container ch17296-db-1 Running \n Container ch17296-db-1 Waiting \n Container ch17296-db-1 Healthy \n Container ch17296-db-1 Running \n Container ch17296-db-1 Waiting \n Container ch17296-db-1 Healthy \n Container ch17296-grader-run-3dd536991bdb Creating \n Container ch17296-grader-run-3dd536991bdb Created \n",
+      "stdout_tail": ".....                                                                    [100%]\n5 passed, 3 deselected in 19.61s\nM3 boundary check OK: M4 SLO evaluator not yet enabled\n"
+    },
+    "m4": {
+      "duration_ms": 29597.72,
+      "exit_code": 0,
+      "passed": true,
+      "script": "/root/wave2_builds/17296/fraud_pipeline_obs_17296/checkpoints/m4/verify.sh",
+      "stderr_tail": " Container ch17296-db-1 Running \n Container ch17296-db-1 Waiting \n Container ch17296-db-1 Healthy \n Container ch17296-db-1 Running \n Container ch17296-db-1 Waiting \n Container ch17296-db-1 Healthy \n Container ch17296-grader-run-42d7b00c4649 Creating \n Container ch17296-grader-run-42d7b00c4649 Created \n",
+      "stdout_tail": "........                                                                 [100%]\n8 passed in 26.61s\n"
+    }
+  },
+  "repo_root": "/root/wave2_builds/17296/fraud_pipeline_obs_17296",
+  "status": "PASS",
+  "topological_order": [
+    "m1",
+    "m2",
+    "m3",
+    "m4"
+  ],
+  "trace": {
+    "errors": [],
+    "path": "/root/wave2_builds/17296/fraud_pipeline_obs_17296/milestones/trace.jsonl",
+    "summary": {
+      "event_count": 8,
+      "milestones_covered": [
+        "m1",
+        "m2",
+        "m3",
+        "m4"
+      ],
+      "milestones_uncovered": [],
+      "per_milestone_events": {
+        "m1": 2,
+        "m2": 2,
+        "m3": 2,
+        "m4": 2
+      },
+      "total_input_tokens": 40790,
+      "total_output_tokens": 19730,
+      "total_wait_ms": 18162.9
+    },
+    "valid": true,
+    "warnings": []
+  },
+  "warnings": []
+}

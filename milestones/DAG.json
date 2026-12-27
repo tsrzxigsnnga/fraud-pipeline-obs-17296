@@ -1,0 +1,51 @@
+{
+  "schema_version": "1.0",
+  "task_id": "fraud_pipeline_obs_17296",
+  "description": "Coupled anti-fraud observability retrofit DAG across opaque ATO baseline and seed=417296 (M1), W3C traceparent spans and PII redaction (M2), bounded Prometheus /metrics SLIs (M3), and VirtualClock SLO alerts plus trace triage CLI (M4).",
+  "milestones": [
+    {
+      "id": "m1",
+      "title": "Opaque ATO Baseline, Schema & Deterministic Seed (417296)",
+      "depends_on": [],
+      "checkpoint_dir": "checkpoints/m1",
+      "checkpoint_script": "verify.sh",
+      "invariants": [
+        "Seed=417296 deterministically populates 300 synthetic accounts and 3,000 logins in PostgreSQL 16",
+        "Baseline ATO rule engine produces deterministic allow/challenge/block mix with observability unimplemented"
+      ]
+    },
+    {
+      "id": "m2",
+      "title": "W3C Traceparent Propagation & Strict PII Redaction",
+      "depends_on": ["m1"],
+      "checkpoint_dir": "checkpoints/m2",
+      "checkpoint_script": "verify.sh",
+      "invariants": [
+        "Every POST /api/v1/login/evaluate emits 4 linked JSONL spans across login_api, velocity_store, rule_eval, challenge_sink",
+        "Zero raw emails or IPv4/IPv6 addresses appear anywhere in spans or error payloads; sha256 prefixes preserved"
+      ]
+    },
+    {
+      "id": "m3",
+      "title": "Bounded Prometheus /metrics SLIs & High-Cardinality Label Guard",
+      "depends_on": ["m1", "m2"],
+      "checkpoint_dir": "checkpoints/m3",
+      "checkpoint_script": "verify.sh",
+      "invariants": [
+        "GET /metrics returns HTTP 200 exposing ato_score_duration_seconds, ato_rule_hits_total, and ato_fallback_total",
+        "Replaying 3,000 logins remains strictly under 400 series with zero user_id/ip/email labels"
+      ]
+    },
+    {
+      "id": "m4",
+      "title": "VirtualClock SLO Alerts, Trace Triage CLI, Parity & <5% Overhead",
+      "depends_on": ["m2", "m3"],
+      "checkpoint_dir": "checkpoints/m4",
+      "checkpoint_script": "verify.sh",
+      "invariants": [
+        "tools/slo_evaluator.py detects latency/timeout burn, fail-open spikes, and >3-sigma block drops with 0 false positives",
+        "tools/trace_triage.py summarizes slowest/failing stages with 100% ATO parity and <5% p95 overhead"
+      ]
+    }
+  ]
+}

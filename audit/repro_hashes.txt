@@ -1,0 +1,7 @@
+task_id=fraud_pipeline_obs_17296
+seed=417296
+build_1_cold_seconds=22
+build_1_seed_sha256=fc913afa934593b29ebd9bf655bce23db59e4dd8aeb36b26bfeff3d6a48939ab
+build_2_cold_seconds=18
+build_2_seed_sha256=fc913afa934593b29ebd9bf655bce23db59e4dd8aeb36b26bfeff3d6a48939ab
+match=IDENTICAL

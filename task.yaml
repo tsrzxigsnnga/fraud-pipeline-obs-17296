@@ -1,0 +1,39 @@
+id: fraud_pipeline_obs_17296
+name: Fraud Pipeline Observability Retrofit (W3C Tracing, Bounded Prometheus SLIs, VirtualClock SLO Alerts)
+category: backend
+track: B4-anti-fraud-observability-engineering
+difficulty: hard
+language: python
+runtime:
+  python: "3.12"
+  database: "postgres:16-alpine"
+  cpus: 2
+  memory_gb: 1.5
+  offline: true
+  network_policy: internal_bridge_only
+seed: 417296
+dataset:
+  logins: 3000
+  accounts: 300
+  slo_window_seconds: 300
+budgets:
+  max_prometheus_series: 400
+  max_p95_overhead_pct: 5.0
+  min_mutation_kill_rate: 0.90
+  max_cold_build_sec: 90
+  max_verifier_sec: 35
+milestones:
+  dag: milestones/DAG.json
+  trace: milestones/trace.jsonl
+  checkpoints_dir: checkpoints
+evaluation:
+  instruction: instruction.md
+  solution: solution/solve.sh
+  patch: solution/reference.patch
+  alt_patch: solution/alt_impl.patch
+  tests:
+    - tests/test_outputs.py
+    - tests/test_anti_cheat.py
+  verify_all: audit/verify_all.sh
+license: MIT
+author: RowanForge <rowanforge@users.noreply.local>

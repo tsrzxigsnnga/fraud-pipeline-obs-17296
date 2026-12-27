@@ -1,0 +1,13 @@
+{
+  "accounts": 300,
+  "compare_hash": "fc913afa934593b29ebd9bf655bce23db59e4dd8aeb36b26bfeff3d6a48939ab",
+  "identical_across_cold_builds": true,
+  "identical_within_build": true,
+  "login_events": 3000,
+  "run1_sha256": "fc913afa934593b29ebd9bf655bce23db59e4dd8aeb36b26bfeff3d6a48939ab",
+  "run2_sha256": "fc913afa934593b29ebd9bf655bce23db59e4dd8aeb36b26bfeff3d6a48939ab",
+  "schema_version": "1.0",
+  "seed": 417296,
+  "status": "PASS",
+  "task_id": "fraud_pipeline_obs_17296"
+}
